@@ -19,6 +19,7 @@ mod errors;
 mod parallel;
 mod progress;
 mod reporting;
+mod tui;
 mod utils;
 
 use reporting::ReportFormatter;
@@ -62,6 +63,10 @@ struct TestParams {
     /// contents (useful for quickly finding missing or new files)
     #[clap(long)]
     existence_only: bool,
+
+    /// browse the results in an interactive terminal UI instead of printing a report
+    #[clap(long)]
+    tui: bool,
 
     #[clap(default_value = ".")]
     path: PathBuf,
@@ -323,6 +328,11 @@ fn test_catalog(params: TestParams) -> anyhow::Result<()> {
     let report =
         load_and_verify_catalog(directory, params.algo, &params.path, params.existence_only)?
             .report;
+
+    if params.tui {
+        crate::tui::run(&report)?;
+        return report.result();
+    }
 
     let mut report_writer: Box<dyn WriteColor> = if let Some(path) = &params.report_filename {
         tracing::debug!("Opening report file {path:?} for writing...");
