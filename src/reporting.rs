@@ -7,9 +7,9 @@ use std::{
 use anyhow::Context;
 use termcolor::{Color, ColorSpec};
 
-use crate::utils::CanonicalPath;
+use crate::{algo::Algorithm, utils::CanonicalPath};
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub enum EntryStatus {
     Ok,
     VerificationError,
@@ -27,22 +27,46 @@ impl EntryStatus {
         }
     }
 
-    /// Whether an entry with this status should be offered for update.
-    /// When `new_only` is set, only newly-discovered (unknown) files qualify;
-    /// otherwise anything but a clean verification qualifies.
-    pub fn is_actionable(&self, new_only: bool) -> bool {
-        if new_only {
-            matches!(self, Self::Unknown)
-        } else {
-            !matches!(self, Self::Ok)
+    pub fn long_name(&self) -> &'static str {
+        match self {
+            Self::Ok => "OK",
+            Self::VerificationError => "Checksum mismatch",
+            Self::Missing => "Missing",
+            Self::Unknown => "Unknown (not in the catalog)",
         }
     }
+
+    fn json_name(&self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::VerificationError => "fail",
+            Self::Missing => "missing",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Problems sort first, in order of severity.
+    fn sort_rank(&self) -> u8 {
+        match self {
+            Self::VerificationError => 0,
+            Self::Missing => 1,
+            Self::Unknown => 2,
+            Self::Ok => 3,
+        }
+    }
+}
+
+/// The catalog hash and the hash of the file on disk, for a mismatch.
+pub struct HashPair {
+    pub expected: Vec<u8>,
+    pub actual: Vec<u8>,
 }
 
 pub struct ReportEntry {
     path: Arc<CanonicalPath<PathBuf>>,
     processed_size: u64,
     status: EntryStatus,
+    hashes: Option<HashPair>,
 }
 
 impl ReportEntry {
@@ -55,7 +79,13 @@ impl ReportEntry {
             path,
             processed_size,
             status,
+            hashes: None,
         }
+    }
+
+    pub fn with_hashes(mut self, expected: Vec<u8>, actual: Vec<u8>) -> Self {
+        self.hashes = Some(HashPair { expected, actual });
+        self
     }
 
     pub fn path(&self) -> &Path {
@@ -73,121 +103,149 @@ impl ReportEntry {
     pub fn status(&self) -> &EntryStatus {
         &self.status
     }
+
+    pub fn hashes(&self) -> Option<&HashPair> {
+        self.hashes.as_ref()
+    }
+}
+
+#[derive(Default)]
+pub struct Counts {
+    pub ok: usize,
+    pub failed: usize,
+    pub missing: usize,
+    pub unknown: usize,
+}
+
+impl Counts {
+    pub fn cataloged(&self) -> usize {
+        self.ok + self.failed + self.missing
+    }
+
+    pub fn total(&self) -> usize {
+        self.cataloged() + self.unknown
+    }
 }
 
 pub trait ReportFormatter {
     fn format(
         &mut self,
         report: &VerificationReport,
-        start_time: std::time::Instant,
+        elapsed: std::time::Duration,
         writer: &mut dyn termcolor::WriteColor,
     ) -> anyhow::Result<()>;
 }
 
 pub fn output_status_line(
     writer: &mut dyn termcolor::WriteColor,
-    path: &Path,
+    path: &str,
     status: &EntryStatus,
 ) -> anyhow::Result<()> {
     write!(writer, "[")?;
 
-    let mut failed_spec = ColorSpec::new();
-    failed_spec
-        .set_fg(Some(Color::Black))
-        .set_bg(Some(Color::Red));
-    let mut missing_spec = ColorSpec::new();
-    missing_spec.set_fg(Some(Color::Red));
-    let mut unknown_spec = ColorSpec::new();
-    unknown_spec.set_fg(Some(Color::Yellow));
-
-    let color_spec = match status {
-        EntryStatus::Ok => None,
-        EntryStatus::VerificationError => Some(&failed_spec),
-        EntryStatus::Missing => Some(&missing_spec),
-        EntryStatus::Unknown => Some(&unknown_spec),
-    };
-
-    if let Some(spec) = &color_spec {
-        writer.set_color(spec)?;
+    let mut spec = ColorSpec::new();
+    match status {
+        EntryStatus::Ok => {}
+        EntryStatus::VerificationError => {
+            spec.set_fg(Some(Color::Black)).set_bg(Some(Color::Red));
+        }
+        EntryStatus::Missing => {
+            spec.set_fg(Some(Color::Red));
+        }
+        EntryStatus::Unknown => {
+            spec.set_fg(Some(Color::Yellow));
+        }
     }
-
+    writer.set_color(&spec)?;
     write!(writer, "{}", status.short_name())?;
     writer.reset()?;
-    writeln!(writer, "] {path:?}")?;
+    writeln!(writer, "] {path}")?;
     Ok(())
 }
 
-pub struct PlainFormatter;
+fn plural(count: usize, word: &str) -> String {
+    if count == 1 {
+        format!("{count} {word}")
+    } else {
+        format!("{count} {word}s")
+    }
+}
+
+/// Tells the user which command handles the problems that were found.
+pub fn next_step_hint(counts: &Counts) -> Option<String> {
+    let mut steps = Vec::new();
+    if counts.failed + counts.missing > 0 {
+        steps.push("run `ratify update` to review changed and missing files");
+    }
+    if counts.unknown > 0 {
+        steps.push("run `ratify append` to add unknown files");
+    }
+    if steps.is_empty() {
+        None
+    } else {
+        Some(format!("Next: {}.", steps.join("; ")))
+    }
+}
+
+pub struct PlainFormatter {
+    pub existence_only: bool,
+}
 
 impl ReportFormatter for PlainFormatter {
     fn format(
         &mut self,
         report: &VerificationReport,
-        start_time: std::time::Instant,
+        elapsed: std::time::Duration,
         writer: &mut dyn termcolor::WriteColor,
     ) -> anyhow::Result<()> {
-        let mut num_ok = 0;
-        let mut num_failed = 0;
-        let mut num_missing = 0;
-        let mut num_unknown = 0;
-        let mut total_bytes = 0;
-        for entry in report.entries.iter() {
-            total_bytes += entry.processed_size;
-            match entry.status {
-                EntryStatus::Ok => {
-                    num_ok += 1;
-                }
-                EntryStatus::VerificationError => {
-                    output_status_line(writer, entry.path(), &entry.status)?;
-                    num_failed += 1
-                }
-                EntryStatus::Missing => {
-                    output_status_line(writer, entry.path(), &entry.status)?;
-                    num_missing += 1
-                }
-                EntryStatus::Unknown => {
-                    output_status_line(writer, entry.path(), &entry.status)?;
-                    num_unknown += 1;
-                }
-            }
-        }
-        writeln!(writer, "{} entries checked", report.entries.len())?;
-        writeln!(writer, "{num_ok} OK")?;
-        writer.set_color(ColorSpec::new().set_fg(Some(Color::Red)))?;
-        if num_failed > 0 {
-            writeln!(writer, "{num_failed} Failed verification")?;
-        }
-        if num_missing > 0 {
-            writeln!(writer, "{num_missing} Missing")?;
+        for entry in report.problems() {
+            output_status_line(writer, &report.display_path(entry.path()), entry.status())?;
         }
 
-        writer.set_color(ColorSpec::new().set_fg(Some(Color::Yellow)))?;
-        if num_unknown > 0 {
-            writeln!(writer, "{num_unknown} Unknown")?;
-        }
-
-        writer.reset()?;
-        let end = std::time::Instant::now();
-        let duration = end.duration_since(start_time);
-        let mut bw = (total_bytes as f64) / duration.as_secs_f64();
-        if bw.is_infinite() {
-            bw = 0.0;
-        }
-
-        writer.set_color(
-            ColorSpec::new()
-                .set_fg(Some(Color::Black))
-                .set_intense(true),
-        )?;
+        let counts = report.counts();
         writeln!(
             writer,
-            "{} done in {duration:?} ({:.02} MB/sec)",
-            human_bytes::human_bytes(total_bytes as f64),
-            bw / 1_000_000.0,
+            "{} checked: {} OK",
+            plural(counts.cataloged(), "cataloged file"),
+            counts.ok
         )?;
-
+        writer.set_color(ColorSpec::new().set_fg(Some(Color::Red)))?;
+        if counts.failed > 0 {
+            writeln!(writer, "{} Failed verification", counts.failed)?;
+        }
+        if counts.missing > 0 {
+            writeln!(writer, "{} Missing", counts.missing)?;
+        }
+        writer.set_color(ColorSpec::new().set_fg(Some(Color::Yellow)))?;
+        if counts.unknown > 0 {
+            writeln!(writer, "{} Unknown (not in the catalog)", counts.unknown)?;
+        }
         writer.reset()?;
-        writeln!(writer)?;
+
+        if !self.existence_only {
+            let mut bw = (report.total_size as f64) / elapsed.as_secs_f64();
+            if !bw.is_finite() {
+                bw = 0.0;
+            }
+            writer.set_color(
+                ColorSpec::new()
+                    .set_fg(Some(Color::Black))
+                    .set_intense(true),
+            )?;
+            writeln!(
+                writer,
+                "{} done in {elapsed:.2?} ({:.02} MB/sec)",
+                human_bytes::human_bytes(report.total_size as f64),
+                bw / 1_000_000.0,
+            )?;
+            writer.reset()?;
+        }
+
+        if let Some(hint) = next_step_hint(&counts) {
+            writer.set_color(ColorSpec::new().set_fg(Some(Color::Cyan)))?;
+            writeln!(writer, "{hint}")?;
+            writer.reset()?;
+        }
 
         Ok(())
     }
@@ -199,81 +257,116 @@ impl ReportFormatter for JsonFormatter {
     fn format(
         &mut self,
         report: &VerificationReport,
-        _start_time: std::time::Instant,
+        _elapsed: std::time::Duration,
         writer: &mut dyn termcolor::WriteColor,
     ) -> anyhow::Result<()> {
-        let mut failed = Vec::new();
-        for entry in report.entries.iter() {
-            match entry.status {
-                EntryStatus::Ok => {}
-                EntryStatus::VerificationError => failed.push(serde_json::json!({
+        let failed: Vec<_> = report
+            .problems()
+            .map(|entry| {
+                serde_json::json!({
                     "path": entry.path(),
-                    "status": "fail"
-                })),
-                EntryStatus::Unknown => failed.push(serde_json::json!({
-                    "path": entry.path(),
-                    "status": "unknown"
-                })),
-                EntryStatus::Missing => failed.push(serde_json::json!({
-                    "path": entry.path(),
-                    "status": "missing"
-                })),
-            }
-        }
+                    "status": entry.status().json_name(),
+                })
+            })
+            .collect();
+        let counts = report.counts();
         let json_report = serde_json::json!({
+            "root": report.root,
+            "catalog": report.catalog_path,
+            "algo": report.algo,
             "processed": report.entries.len(),
             "total_size": report.total_size,
+            "counts": {
+                "ok": counts.ok,
+                "fail": counts.failed,
+                "missing": counts.missing,
+                "unknown": counts.unknown,
+            },
             "failed": failed,
         });
-        serde_json::to_writer(writer, &json_report).context("Failed serializing report")
+        serde_json::to_writer_pretty(&mut *writer, &json_report)
+            .context("Failed serializing report")?;
+        writeln!(writer)?;
+        Ok(())
     }
 }
 
 pub struct VerificationReport {
     total_size: u64,
     entries: Vec<ReportEntry>,
+    root: PathBuf,
+    catalog_path: PathBuf,
+    algo: Option<Algorithm>,
 }
 
 impl VerificationReport {
-    pub(crate) fn update_unknown(&mut self, mut all_paths: HashSet<CanonicalPath<PathBuf>>) {
+    /// Adds the files that are not in the catalog, records where the catalog
+    /// is, and sorts the entries: problems first, then by path.
+    pub(crate) fn finalize(
+        &mut self,
+        root: &Path,
+        catalog_path: &Path,
+        algo: Algorithm,
+        mut all_paths: HashSet<CanonicalPath<PathBuf>>,
+    ) {
         for entry in self.entries.iter() {
             all_paths.remove(entry.canonical_path());
         }
 
-        for path in all_paths {
-            self.entries.push(ReportEntry {
-                path: Arc::new(path),
-                processed_size: 0,
-                status: EntryStatus::Unknown,
-            });
-        }
+        self.entries.extend(
+            all_paths
+                .into_iter()
+                .map(|path| ReportEntry::new(Arc::new(path), 0, EntryStatus::Unknown)),
+        );
+        self.entries.sort_by(|a, b| {
+            (a.status.sort_rank(), a.path()).cmp(&(b.status.sort_rank(), b.path()))
+        });
+
+        self.root = root.to_owned();
+        self.catalog_path = catalog_path.to_owned();
+        self.algo = Some(algo);
     }
 
     pub fn entries(&self) -> &[ReportEntry] {
         &self.entries
     }
 
-    pub(crate) fn result(&self) -> Result<(), anyhow::Error> {
-        let mut has_unknown = false;
-        let mut has_missing = false;
+    pub fn problems(&self) -> impl Iterator<Item = &ReportEntry> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.status != EntryStatus::Ok)
+    }
 
-        for entry in self.entries.iter() {
-            match &entry.status {
-                EntryStatus::VerificationError => {
-                    anyhow::bail!(crate::errors::Error::Failed);
-                }
-                EntryStatus::Missing => {
-                    has_missing = true;
-                }
-                EntryStatus::Unknown => {
-                    has_unknown = true;
-                }
-                _ => (),
+    pub fn counts(&self) -> Counts {
+        let mut counts = Counts::default();
+        for entry in &self.entries {
+            match entry.status {
+                EntryStatus::Ok => counts.ok += 1,
+                EntryStatus::VerificationError => counts.failed += 1,
+                EntryStatus::Missing => counts.missing += 1,
+                EntryStatus::Unknown => counts.unknown += 1,
             }
         }
-        if has_missing {
+        counts
+    }
+
+    /// Shows `path` relative to the catalog root.
+    pub fn display_path(&self, path: &Path) -> String {
+        path.strip_prefix(&self.root)
+            .unwrap_or(path)
+            .display()
+            .to_string()
+    }
+
+    pub(crate) fn result(&self, allow_unknown: bool) -> Result<(), anyhow::Error> {
+        let counts = self.counts();
+        if counts.failed > 0 {
+            anyhow::bail!(crate::errors::Error::Failed);
+        }
+        if counts.missing > 0 {
             anyhow::bail!(crate::errors::Error::Missing);
-        } else if has_unknown {
+        }
+        if counts.unknown > 0 && !allow_unknown {
             anyhow::bail!(crate::errors::Error::Unknown);
         }
         Ok(())
@@ -290,6 +383,9 @@ impl FromIterator<ReportEntry> for VerificationReport {
         Self {
             entries,
             total_size,
+            root: PathBuf::new(),
+            catalog_path: PathBuf::new(),
+            algo: None,
         }
     }
 }

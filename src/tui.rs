@@ -7,10 +7,11 @@ use ratatui::{
     Frame,
 };
 
-use crate::reporting::{EntryStatus, ReportEntry, VerificationReport};
+use crate::reporting::{Counts, EntryStatus, ReportEntry, VerificationReport};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Filter {
+    Problems,
     All,
     Ok,
     Errors,
@@ -19,7 +20,8 @@ enum Filter {
 }
 
 impl Filter {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
+        Self::Problems,
         Self::All,
         Self::Ok,
         Self::Errors,
@@ -29,6 +31,7 @@ impl Filter {
 
     fn label(self) -> &'static str {
         match self {
+            Self::Problems => "Problems",
             Self::All => "All",
             Self::Ok => "OK",
             Self::Errors => "Errors",
@@ -37,9 +40,24 @@ impl Filter {
         }
     }
 
+    fn hotkey(self) -> char {
+        match self {
+            Self::Problems => 'p',
+            Self::All => 'a',
+            Self::Ok => 'o',
+            Self::Errors => 'e',
+            Self::Missing => 'm',
+            Self::Unknown => 'u',
+        }
+    }
+
+    fn from_hotkey(key: char) -> Option<Self> {
+        Self::ALL.into_iter().find(|filter| filter.hotkey() == key)
+    }
+
     fn color(self) -> Color {
         match self {
-            Self::All => Color::White,
+            Self::Problems | Self::All => Color::White,
             Self::Ok => Color::Green,
             Self::Errors => Color::Red,
             Self::Missing => Color::Magenta,
@@ -49,6 +67,7 @@ impl Filter {
 
     fn matches(self, status: &EntryStatus) -> bool {
         match self {
+            Self::Problems => !matches!(status, EntryStatus::Ok),
             Self::All => true,
             Self::Ok => matches!(status, EntryStatus::Ok),
             Self::Errors => matches!(status, EntryStatus::VerificationError),
@@ -59,9 +78,10 @@ impl Filter {
 
     fn count(self, counts: &Counts) -> usize {
         match self {
-            Self::All => counts.total,
+            Self::Problems => counts.total() - counts.ok,
+            Self::All => counts.total(),
             Self::Ok => counts.ok,
-            Self::Errors => counts.errors,
+            Self::Errors => counts.failed,
             Self::Missing => counts.missing,
             Self::Unknown => counts.unknown,
         }
@@ -77,51 +97,35 @@ fn status_color(status: &EntryStatus) -> Color {
     }
 }
 
-struct Counts {
-    total: usize,
-    ok: usize,
-    errors: usize,
-    missing: usize,
-    unknown: usize,
-}
-
-impl Counts {
-    fn compute(report: &VerificationReport) -> Self {
-        let mut counts = Self {
-            total: 0,
-            ok: 0,
-            errors: 0,
-            missing: 0,
-            unknown: 0,
-        };
-        for entry in report.entries() {
-            counts.total += 1;
-            match entry.status() {
-                EntryStatus::Ok => counts.ok += 1,
-                EntryStatus::VerificationError => counts.errors += 1,
-                EntryStatus::Missing => counts.missing += 1,
-                EntryStatus::Unknown => counts.unknown += 1,
-            }
-        }
-        counts
-    }
-}
+const PAGE_SIZE: isize = 10;
 
 struct App<'a> {
     report: &'a VerificationReport,
     counts: Counts,
     filter_index: usize,
+    search: String,
+    searching: bool,
     visible: Vec<usize>,
     list_state: ListState,
 }
 
 impl<'a> App<'a> {
     fn new(report: &'a VerificationReport) -> Self {
-        let counts = Counts::compute(report);
+        let counts = report.counts();
+        let filter_index = if counts.total() == counts.ok {
+            Filter::ALL
+                .iter()
+                .position(|&f| f == Filter::All)
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let mut app = Self {
             report,
             counts,
-            filter_index: 0,
+            filter_index,
+            search: String::new(),
+            searching: false,
             visible: Vec::new(),
             list_state: ListState::default(),
         };
@@ -133,14 +137,22 @@ impl<'a> App<'a> {
         Filter::ALL[self.filter_index]
     }
 
+    fn display_path(&self, entry: &ReportEntry) -> String {
+        self.report.display_path(entry.path())
+    }
+
     fn recompute_visible(&mut self) {
         let filter = self.filter();
+        let search = self.search.to_lowercase();
         self.visible = self
             .report
             .entries()
             .iter()
             .enumerate()
             .filter(|(_, entry)| filter.matches(entry.status()))
+            .filter(|(_, entry)| {
+                search.is_empty() || self.display_path(entry).to_lowercase().contains(&search)
+            })
             .map(|(index, _)| index)
             .collect();
 
@@ -179,7 +191,8 @@ impl<'a> App<'a> {
         self.report.entries().get(entry_index)
     }
 
-    fn move_selection(&mut self, delta: isize) {
+    /// Moves by one entry with wrap-around.
+    fn step_selection(&mut self, delta: isize) {
         if self.visible.is_empty() {
             return;
         }
@@ -187,6 +200,33 @@ impl<'a> App<'a> {
         let current = self.list_state.selected().unwrap_or(0) as isize;
         self.list_state
             .select(Some((current + delta).rem_euclid(len) as usize));
+    }
+
+    /// Moves by a page, or to an end, without wrap-around.
+    fn jump_selection(&mut self, delta: isize) {
+        if self.visible.is_empty() {
+            return;
+        }
+        let last = self.visible.len() as isize - 1;
+        let current = self.list_state.selected().unwrap_or(0) as isize;
+        self.list_state
+            .select(Some((current + delta).clamp(0, last) as usize));
+    }
+
+    fn edit_search(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Enter => self.searching = false,
+            KeyCode::Esc => {
+                self.searching = false;
+                self.search.clear();
+            }
+            KeyCode::Backspace => {
+                self.search.pop();
+            }
+            KeyCode::Char(c) => self.search.push(c),
+            _ => return,
+        }
+        self.recompute_visible();
     }
 }
 
@@ -201,26 +241,66 @@ fn run_app(terminal: &mut ratatui::DefaultTerminal, mut app: App) -> anyhow::Res
     loop {
         terminal.draw(|frame| draw(frame, &mut app))?;
 
-        if let Event::Key(key) = event::read()? {
-            if key.kind != KeyEventKind::Press {
-                continue;
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            break Ok(());
+        }
+        if app.searching {
+            app.edit_search(key.code);
+            continue;
+        }
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => break Ok(()),
+            KeyCode::Down | KeyCode::Char('j') => app.step_selection(1),
+            KeyCode::Up | KeyCode::Char('k') => app.step_selection(-1),
+            KeyCode::PageDown => app.jump_selection(PAGE_SIZE),
+            KeyCode::PageUp => app.jump_selection(-PAGE_SIZE),
+            KeyCode::Home | KeyCode::Char('g') => app.jump_selection(isize::MIN / 2),
+            KeyCode::End | KeyCode::Char('G') => app.jump_selection(isize::MAX / 2),
+            KeyCode::Tab => app.next_filter(),
+            KeyCode::BackTab => app.prev_filter(),
+            KeyCode::Char('/') => app.searching = true,
+            KeyCode::Char(c) => {
+                if let Some(filter) = Filter::from_hotkey(c) {
+                    app.set_filter(filter);
+                }
             }
-            match key.code {
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break Ok(()),
-                KeyCode::Char('q') | KeyCode::Esc => break Ok(()),
-                KeyCode::Down | KeyCode::Char('j') => app.move_selection(1),
-                KeyCode::Up | KeyCode::Char('k') => app.move_selection(-1),
-                KeyCode::Tab => app.next_filter(),
-                KeyCode::BackTab => app.prev_filter(),
-                KeyCode::Char('a') => app.set_filter(Filter::All),
-                KeyCode::Char('o') => app.set_filter(Filter::Ok),
-                KeyCode::Char('e') => app.set_filter(Filter::Errors),
-                KeyCode::Char('m') => app.set_filter(Filter::Missing),
-                KeyCode::Char('u') => app.set_filter(Filter::Unknown),
-                _ => {}
-            }
+            _ => {}
         }
     }
+}
+
+fn details_lines<'a>(app: &App, entry: &ReportEntry) -> Vec<Line<'a>> {
+    let color = status_color(entry.status());
+    let mut lines = vec![
+        Line::from(format!("Path: {}", app.display_path(entry))),
+        Line::from(vec![
+            Span::raw("Status: "),
+            Span::styled(entry.status().long_name(), Style::default().fg(color)),
+        ]),
+    ];
+    if entry.processed_size() > 0 {
+        lines.push(Line::from(format!(
+            "Size: {}",
+            human_bytes::human_bytes(entry.processed_size() as f64)
+        )));
+    }
+    if let Some(hashes) = entry.hashes() {
+        lines.push(Line::from(format!(
+            "Expected: {}",
+            hex::encode(&hashes.expected)
+        )));
+        lines.push(Line::from(format!(
+            "Actual:   {}",
+            hex::encode(&hashes.actual)
+        )));
+    }
+    lines
 }
 
 fn draw(frame: &mut Frame, app: &mut App) {
@@ -231,14 +311,19 @@ fn draw(frame: &mut Frame, app: &mut App) {
     ])
     .areas(frame.area());
     let [list_area, details_area] =
-        Layout::horizontal([Constraint::Percentage(65), Constraint::Percentage(35)])
+        Layout::horizontal([Constraint::Percentage(60), Constraint::Percentage(40)])
             .areas(main_area);
 
     let tab_titles: Vec<Line> = Filter::ALL
         .iter()
         .map(|&filter| {
             Line::from(Span::styled(
-                format!("{} ({})", filter.label(), filter.count(&app.counts)),
+                format!(
+                    "{} ({}) [{}]",
+                    filter.label(),
+                    filter.count(&app.counts),
+                    filter.hotkey()
+                ),
                 Style::default().fg(filter.color()),
             ))
         })
@@ -267,12 +352,18 @@ fn draw(frame: &mut Frame, app: &mut App) {
                     format!("[{}] ", entry.status().short_name()),
                     Style::default().fg(color).add_modifier(Modifier::BOLD),
                 ),
-                Span::raw(entry.path().display().to_string()),
+                Span::raw(app.display_path(entry)),
             ]))
         })
         .collect();
 
-    let list_title = format!("Entries ({}/{})", app.visible.len(), app.counts.total);
+    let mut list_title = format!("Entries ({}/{})", app.visible.len(), app.counts.total());
+    if app.searching || !app.search.is_empty() {
+        list_title.push_str(&format!(" search: {}", app.search));
+        if app.searching {
+            list_title.push('_');
+        }
+    }
 
     let list = List::new(items)
         .block(Block::default().borders(Borders::ALL).title(list_title))
@@ -281,36 +372,22 @@ fn draw(frame: &mut Frame, app: &mut App) {
 
     frame.render_stateful_widget(list, list_area, &mut app.list_state);
 
-    let details_lines = if let Some(entry) = app.selected_entry() {
-        let color = status_color(entry.status());
-        vec![
-            Line::from(vec![
-                Span::raw("Path: "),
-                Span::raw(entry.path().display().to_string()),
-            ]),
-            Line::from(vec![
-                Span::raw("Status: "),
-                Span::styled(entry.status().short_name(), Style::default().fg(color)),
-            ]),
-            Line::from(format!(
-                "Processed: {}",
-                human_bytes::human_bytes(entry.processed_size() as f64)
-            )),
-        ]
-    } else {
-        vec![Line::from("No entry selected")]
+    let details = match app.selected_entry() {
+        Some(entry) => details_lines(app, entry),
+        None => vec![Line::from("No entry selected")],
     };
-
-    let details = Paragraph::new(details_lines)
+    let details = Paragraph::new(details)
         .block(Block::default().borders(Borders::ALL).title("Details"))
         .wrap(Wrap { trim: false });
 
     frame.render_widget(details, details_area);
 
-    let help = Paragraph::new(
-        "q/Esc/Ctrl+C: quit   ↑/k ↓/j: navigate   Tab/Shift+Tab: switch filter   a/o/e/m/u: jump to filter",
-    )
-    .style(Style::default().fg(Color::DarkGray));
+    let help_text = if app.searching {
+        "Type to search   Enter: keep search   Esc: clear search"
+    } else {
+        "q/Esc: quit   ↑↓/jk: move   PgUp/PgDn g/G: jump   Tab: next filter   /: search"
+    };
+    let help = Paragraph::new(help_text).style(Style::default().fg(Color::DarkGray));
 
     frame.render_widget(help, help_area);
 }

@@ -7,7 +7,7 @@ const SIZE_UPDATE_FREQ: std::time::Duration = std::time::Duration::from_secs(3);
 const PROGRESS_BAR_TEMPLATE: &str =
     "[{elapsed_precise}] {bar:40.cyan/blue} {prefix} {pos:>7}/{len:7} {msg}";
 const SPINNER_TEMPLATE: &str =
-    "[{elapsed_precise}] {spinner:.cyan/blue} {prefix} {pos:>7}/{prefix}+ {msg}";
+    "[{elapsed_precise}] {spinner:.cyan/blue} {prefix} {pos:>7}/{len}+ {msg}";
 
 #[derive(Clone)]
 pub struct ProgressBar {
@@ -87,8 +87,11 @@ impl ProgressBar {
         let count = self
             .discovered_count
             .load(std::sync::atomic::Ordering::Relaxed);
-        self.bar
-            .set_prefix(format!("{} {}", self.description, count));
+        self.bar.set_length(count);
+    }
+
+    pub fn finish(&self) {
+        self.bar.finish_and_clear();
     }
 
     pub fn notify_record_processed(&self, record_size: Option<u64>) {
