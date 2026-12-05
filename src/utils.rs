@@ -51,21 +51,35 @@ impl Drop for RawModeGuard {
     }
 }
 
-pub(crate) fn read_single_char() -> anyhow::Result<char> {
-    use crossterm::event::{self, Event, KeyCode};
+/// A key press at an interactive prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Key {
+    Char(char),
+    Enter,
+    /// Ctrl+C or Esc. Raw mode turns Ctrl+C into a key press, not a signal.
+    Interrupt,
+}
+
+pub(crate) fn read_key() -> anyhow::Result<Key> {
+    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 
     let _guard = RawModeGuard::enable()?;
 
     loop {
-        match event::read()? {
-            Event::Key(key_event) => {
-                let ch = match key_event.code {
-                    KeyCode::Char(c) => c,
-                    _ => continue,
-                };
-                break Ok(ch);
-            }
-            _ => continue,
+        let Event::Key(key_event) = event::read()? else {
+            continue;
+        };
+        if key_event.kind != KeyEventKind::Press {
+            continue;
         }
+        break Ok(match key_event.code {
+            KeyCode::Char('c') if key_event.modifiers.contains(KeyModifiers::CONTROL) => {
+                Key::Interrupt
+            }
+            KeyCode::Esc => Key::Interrupt,
+            KeyCode::Enter => Key::Enter,
+            KeyCode::Char(c) => Key::Char(c.to_ascii_lowercase()),
+            _ => continue,
+        });
     }
 }

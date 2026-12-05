@@ -30,7 +30,7 @@ def run_interactive_update(binary, directory, file_response, proceed_response='y
 
     try:
         # First expect the file update choice question
-        child.expect(r"\[S\]kip \[U\]pdate \[D\]irectory \[A\]ll \(default: Skip\):", timeout=10)
+        child.expect(r"\(\d+/\d+\) \[S\]kip \[U\]pdate \[D\]irectory \[A\]ll \[Q\]uit \(default: Skip\):", timeout=10)
 
         # Send the file response
         child.send(file_response)
@@ -192,3 +192,45 @@ def test_update_with_yes_flag(directory, run, algorithm, random_data_gen):
     run(f"update --yes {directory}")
     with catalog.path.open() as f:
         assert "new_file" in f.read()
+
+def test_interactive_update_unknown_key_reasks_and_quit_cancels(directory, binary):
+    subprocess.check_call(f"{binary} sign .", shell=True, cwd=directory)
+    catalog = directory / "ratify-catalog.sha256"
+    original = catalog.read_text()
+    (directory / "c").write_bytes(b"corrupted")
+
+    child = pexpect.spawn(f"{binary} update .", cwd=str(directory), timeout=10)
+    child.expect(r"\(1/1\) \[S\]kip")
+    child.send("y")
+    child.expect("Unknown choice")
+    child.expect(r"\(1/1\) \[S\]kip")
+    child.send("q")
+    child.expect("Update cancelled")
+    child.expect(pexpect.EOF)
+    child.close()
+
+    assert child.exitstatus == 0
+    assert catalog.read_text() == original
+
+
+def test_interactive_update_groups_planned_changes(directory, binary):
+    subprocess.check_call(f"{binary} sign .", shell=True, cwd=directory)
+    (directory / "c").write_bytes(b"corrupted")
+    (directory / "a" / "1").unlink()
+    (directory / "new").write_bytes(b"new")
+
+    child = pexpect.spawn(f"{binary} update .", cwd=str(directory), timeout=10)
+    child.expect(r"\(1/3\) \[S\]kip")
+    child.send("a")
+    child.expect(r"Update checksum \(1\)")
+    child.expect(r"Remove missing file \(1\)")
+    child.expect(r"Add new file \(1\)")
+    child.expect(r"Proceed with updates\? \[y/N\]:")
+    child.send("y")
+    child.expect("1 updated, 1 removed, 1 added")
+    child.expect(pexpect.EOF)
+    child.close()
+
+    assert child.exitstatus == 0
+    result = subprocess.run(f"{binary} test .", shell=True, cwd=directory)
+    assert result.returncode == 0

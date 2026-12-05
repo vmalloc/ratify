@@ -31,73 +31,137 @@ pub(crate) fn is_ignored(matcher: &ignore::gitignore::Gitignore, relpath: &str) 
 pub struct Directory {
     path: CanonicalPath<PathBuf>,
     catalog_path: Option<CanonicalPath<PathBuf>>,
+    /// A subdirectory of `path`. When set, only files below it are checked.
+    scope: Option<PathBuf>,
+}
+
+/// One file found by [`Directory::walk_files`], with its path relative to the
+/// catalog root.
+pub(crate) type WalkedFile = (walkdir::DirEntry, String);
+
+/// Makes `file` absolute against the current directory. Resolves symlinks in
+/// its parent directory, so it compares equal to the paths found by the walk.
+/// The file itself does not need to exist.
+fn resolve_file_path(file: &Path) -> anyhow::Result<CanonicalPath<PathBuf>> {
+    let absolute = std::path::absolute(file)
+        .with_context(|| format!("Failed resolving catalog file path {file:?}"))?;
+    let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) else {
+        anyhow::bail!("Invalid catalog file path {file:?}");
+    };
+    let parent = std::fs::canonicalize(parent)
+        .with_context(|| format!("Failed resolving directory of catalog file {file:?}"))?;
+    Ok(parent.join(name).assume_canonical())
+}
+
+fn canonical_dir(path: &Path) -> anyhow::Result<CanonicalPath<PathBuf>> {
+    let path =
+        std::fs::canonicalize(path).with_context(|| format!("Failed resolving path {path:?}"))?;
+    if !path.is_dir() {
+        anyhow::bail!("{path:?} is not a directory");
+    }
+    Ok(path.assume_canonical())
+}
+
+fn has_catalog(dir: &Path, algo: Option<Algorithm>) -> bool {
+    Algorithm::find_catalogs(dir)
+        .iter()
+        .any(|(found, _)| algo.is_none_or(|algo| algo == *found))
 }
 
 impl Directory {
-    pub fn from_params(path: impl Into<PathBuf>, catalog_file: Option<PathBuf>) -> anyhow::Result<Self> {
-        if let Some(catalog_file) = catalog_file {
-            Self::with_catalog_file(path, catalog_file)
-        } else {
-            Self::new(path)
-        }
-    }
-
-    pub fn new(path: impl Into<PathBuf>) -> anyhow::Result<Self> {
-        let path = path.into();
-        let path = std::fs::canonicalize(&path)
-            .with_context(|| format!("Failed resolve path {path:?}"))?
-            .assume_canonical();
-
-        Ok(Self {
-            path,
-            catalog_path: None,
-        })
-    }
-
-    pub fn with_catalog_file(
-        path: impl Into<PathBuf>,
-        catalog_file: impl Into<PathBuf>,
+    /// Builds the directory that `sign` writes a new catalog for.
+    pub fn from_params(
+        path: impl AsRef<Path>,
+        catalog_file: Option<PathBuf>,
     ) -> anyhow::Result<Self> {
-        let path = path.into();
-        let path = std::fs::canonicalize(&path)
-            .with_context(|| format!("Failed resolve path {path:?}"))?
-            .assume_canonical();
-
-        let catalog_file = catalog_file.into();
-        let catalog_file = if catalog_file.is_absolute() {
-            catalog_file.assume_canonical()
-        } else {
-            path.as_path().join(catalog_file).assume_canonical()
-        };
-
         Ok(Self {
-            path,
-            catalog_path: Some(catalog_file),
+            path: canonical_dir(path.as_ref())?,
+            catalog_path: catalog_file.as_deref().map(resolve_file_path).transpose()?,
+            scope: None,
         })
     }
 
-    pub fn load(self, algo: Option<Algorithm>) -> anyhow::Result<Catalog> {
-        let (algo, filename) = if let Some(custom_file) = &self.catalog_path {
+    /// Finds the catalog for an existing directory. If `path` has no catalog,
+    /// searches its parent directories, and limits the check to `path`.
+    pub fn discover(
+        path: impl AsRef<Path>,
+        catalog_file: Option<PathBuf>,
+        algo: Option<Algorithm>,
+    ) -> anyhow::Result<Self> {
+        let mut directory = Self::from_params(path, catalog_file)?;
+        if directory.catalog_path.is_some() || has_catalog(directory.path(), algo) {
+            return Ok(directory);
+        }
+        let root = directory
+            .path()
+            .ancestors()
+            .skip(1)
+            .find(|ancestor| has_catalog(ancestor, algo))
+            .map(Path::to_owned);
+        if let Some(root) = root {
+            tracing::debug!("Using catalog of parent directory {root:?}");
+            let scope = std::mem::replace(&mut directory.path, root.assume_canonical());
+            directory.scope = Some(scope.as_path().to_owned());
+        }
+        Ok(directory)
+    }
+
+    /// The directory to check: the scope if one is set, else the catalog root.
+    pub fn scan_path(&self) -> &Path {
+        self.scope.as_deref().unwrap_or(self.path())
+    }
+
+    pub fn scope(&self) -> Option<&Path> {
+        self.scope.as_deref()
+    }
+
+    fn no_catalog_error(&self, algo: Option<Algorithm>) -> anyhow::Error {
+        let names = match algo {
+            Some(algo) => Algorithm::lookup_description(self.path()).replace("<algo>", algo.into()),
+            None => Algorithm::lookup_description(self.path()),
+        };
+        anyhow::format_err!(
+            "No catalog found in {:?} or its parent directories (looked for {names}). \
+             Run `ratify sign` to create one, or pass --catalog-file",
+            self.path()
+        )
+    }
+
+    fn locate_catalog(
+        &self,
+        algo: Option<Algorithm>,
+    ) -> anyhow::Result<(Algorithm, CanonicalPath<PathBuf>)> {
+        if let Some(custom_file) = &self.catalog_path {
             let algo = algo
                 .or_else(|| Algorithm::try_deduce_from_file(custom_file.as_path()))
                 .ok_or_else(|| anyhow::format_err!(
                     "Failed to detect algorithm from catalog file {custom_file:?}. Please specify algorithm explicitly using --algo"
                 ))?;
-            (algo, custom_file.clone())
-        } else if let Some(algo) = algo {
-            let path = if let Some((_, legacy_path)) = Algorithm::try_deduce_from_path(self.path.as_path())
-                .filter(|(detected_algo, _)| *detected_algo == algo)
-            {
-                legacy_path.assume_canonical()
-            } else {
-                self.signature_file_path(algo)
-            };
-            (algo, path)
-        } else if let Some((algo, path)) = Algorithm::try_deduce_from_path(self.path.as_path()) {
-            (algo, path.assume_canonical())
-        } else {
-            anyhow::bail!("Failed to detect signature file");
+            return Ok((algo, custom_file.clone()));
+        }
+
+        let candidates: Vec<_> = Algorithm::find_catalogs(self.path())
+            .into_iter()
+            .filter(|(found, _)| algo.is_none_or(|algo| algo == *found))
+            .collect();
+        let Some((algo, path)) = candidates.first().cloned() else {
+            return Err(self.no_catalog_error(algo));
         };
+        if candidates.len() > 1 {
+            let names = candidates
+                .iter()
+                .map(|(_, path)| crate::output::file_name(path))
+                .join(", ");
+            crate::output::warn(&format!(
+                "Several catalogs found ({names}). Using {}. Pass --algo or --catalog-file to choose.",
+                crate::output::file_name(&path)
+            ))?;
+        }
+        Ok((algo, path.assume_canonical()))
+    }
+
+    pub fn load(self, algo: Option<Algorithm>) -> anyhow::Result<Catalog> {
+        let (algo, filename) = self.locate_catalog(algo)?;
 
         tracing::debug!("Opening signature file {filename:?}...");
         let file = std::io::BufReader::new(
@@ -107,15 +171,14 @@ impl Directory {
         let mut entries = BTreeMap::new();
 
         for (lineno, line) in file.lines().enumerate().map(|(lineno, l)| (lineno + 1, l)) {
-            let line = line.context("Cannot read file")?;
-            let (hash, entry_path) = line.split_once(" *").ok_or_else(|| {
-                anyhow::anyhow!("Syntax error at line {} of {:?}", lineno, filename)
-            })?;
+            let line = line.with_context(|| format!("Failed reading {filename:?}"))?;
+            let Some((hash, entry_path)) = parse_catalog_line(&line)
+                .with_context(|| format!("Line {lineno} of {filename:?}"))?
+            else {
+                continue;
+            };
 
-            let entry = hex::decode(hash)
-                .map_err(|_| anyhow::anyhow!("Failed parsing line {lineno}: invalid hash"))?;
-
-            let prev = entries.insert(entry_path.to_string(), entry);
+            let prev = entries.insert(entry_path.to_string(), hash);
             if prev.is_some() {
                 anyhow::bail!(
                     "Entry {entry_path:?} appears multiple times in {:?}",
@@ -170,24 +233,36 @@ impl Directory {
         Ok(Arc::new(matcher))
     }
 
+    /// Walks the files below [`Self::scan_path`]. Skips directories, catalog
+    /// files, `excluded` paths and files that `.ratify-ignore` excludes.
+    pub(crate) fn walk_files(
+        &self,
+        excluded: HashSet<PathBuf>,
+    ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<WalkedFile>> + Send + 'static> {
+        let ignore_matcher = self.load_ignore_matcher()?;
+        let root = self.path().to_owned();
+
+        Ok(walkdir::WalkDir::new(self.scan_path())
+            .into_iter()
+            .filter_ok(|entry| !entry.file_type().is_dir() && !entry.path().is_dir())
+            .map(move |maybe_entry| {
+                let entry = maybe_entry.context("Failed reading directory")?;
+                let relative_path = pathdiff::diff_paths(entry.path(), &root).ok_or_else(|| {
+                    anyhow::format_err!("Unable to get relative path for {:?}", entry.path())
+                })?;
+                let skip = excluded.contains(entry.path())
+                    || Algorithm::is_catalog_file(&root, entry.path())
+                    || is_ignored(&ignore_matcher, &relative_path.to_string_lossy());
+                Ok((!skip).then(|| (entry, relative_path.to_string_lossy().into_owned())))
+            })
+            .filter_map(Result::transpose))
+    }
+
     pub fn get_catalog_file_path(&self, algo: Algorithm) -> CanonicalPath<PathBuf> {
         if let Some(custom_file) = &self.catalog_path {
             custom_file.clone()
         } else {
             self.signature_file_path(algo)
-        }
-    }
-
-    pub(crate) fn catalog_metadata(&self, algo: Algorithm) -> CatalogMetadata {
-        let signature_filename = self.signature_filename(algo);
-        let signature_file_path = self
-            .path
-            .as_path()
-            .join(signature_filename)
-            .assume_canonical();
-        CatalogMetadata {
-            algo,
-            signature_file_path,
         }
     }
 
@@ -203,17 +278,37 @@ impl Directory {
     }
 
     pub(crate) fn empty_catalog(self, algo: Algorithm) -> Catalog {
-        let metadata = if let Some(custom_file) = &self.catalog_path {
-            Arc::new(self.catalog_metadata_with_file(algo, custom_file.clone()))
-        } else {
-            Arc::new(self.catalog_metadata(algo))
-        };
+        let metadata =
+            Arc::new(self.catalog_metadata_with_file(algo, self.get_catalog_file_path(algo)));
         Catalog {
             directory: self,
             entries: Default::default(),
             metadata,
         }
     }
+}
+
+/// Parses one catalog line. Accepts the binary form (`<hash> *<path>`) and the
+/// text form (`<hash>  <path>`) of `sha256sum` and similar tools. Returns
+/// `None` for blank lines and for comment lines that start with `#` or `;`.
+fn parse_catalog_line(line: &str) -> anyhow::Result<Option<(Vec<u8>, &str)>> {
+    let line = line.trim_end_matches('\r');
+    if line.trim().is_empty() || line.starts_with('#') || line.starts_with(';') {
+        return Ok(None);
+    }
+    let (hash, rest) = line
+        .split_once(' ')
+        .ok_or_else(|| anyhow::format_err!("Syntax error: expected `<hash> *<path>`"))?;
+    let path = rest
+        .strip_prefix('*')
+        .or_else(|| rest.strip_prefix(' '))
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| anyhow::format_err!("Syntax error: expected `<hash> *<path>`"))?;
+    let hash = hex::decode(hash).map_err(|_| anyhow::format_err!("Invalid hash {hash:?}"))?;
+    // `sha256sum ./file` writes `./file`. Keys must match the relative paths
+    // that ratify computes, or updates would add duplicate entries.
+    let path = path.strip_prefix("./").unwrap_or(path);
+    Ok(Some((hash, path)))
 }
 
 pub(crate) struct CatalogMetadata {
@@ -239,43 +334,18 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    /// Hashes every file that is not in the catalog yet and adds it.
+    /// Returns the number of bytes hashed.
     pub fn populate_with_progress(
         &mut self,
         progress_bar: Option<crate::progress::ProgressBar>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<u64> {
         let existing_relpaths: HashSet<String> = self.entries.keys().cloned().collect();
+        let excluded = HashSet::from([self.metadata.signature_file_path.as_path().to_owned()]);
 
-        let ignore_matcher = self.directory.load_ignore_matcher()?;
-
-        let iterator = walkdir::WalkDir::new(self.directory.path())
-            .into_iter()
-            .filter_ok(|entry| !entry.path().is_dir())
-            .filter_ok({
-                let metadata = self.metadata.clone();
-                move |entry| entry.path() != metadata.signature_file_path.as_path()
-            })
-            .map({
-                let directory_path = self.directory.path().to_owned();
-                move |maybe_entry| {
-                    maybe_entry.context("Failed reading entry").and_then({
-                        |entry| {
-                            let relative_path = pathdiff::diff_paths(entry.path(), &directory_path)
-                                .ok_or_else(|| {
-                                    anyhow::format_err!(
-                                        "Unable to get relative path for {:?}",
-                                        entry.path()
-                                    )
-                                })?;
-
-                            Ok((entry, relative_path.to_string_lossy().to_string()))
-                        }
-                    })
-                }
-            })
-            .filter_ok({
-                let ignore_matcher = ignore_matcher.clone();
-                move |(_, relpath)| !is_ignored(&ignore_matcher, relpath)
-            })
+        let iterator = self
+            .directory
+            .walk_files(excluded)?
             .filter_ok(move |(_, relpath)| !existing_relpaths.contains(relpath));
         let metadata = self.metadata.clone();
 
@@ -314,13 +384,15 @@ impl Catalog {
             results_iter
         };
 
+        let mut total_size = 0;
         for result in results_iter {
-            let (_, relative_filename, signature) = result?;
+            let (size, relative_filename, signature) = result?;
+            total_size += size;
             let prev = self.entries.insert(relative_filename, signature);
             assert!(prev.is_none(), "Entry was already in catalog!")
         }
 
-        Ok(())
+        Ok(total_size)
     }
 
     pub fn write_signature_file(&self, allow_existing: bool) -> anyhow::Result<()> {
@@ -375,15 +447,19 @@ impl Entry {
             }
         };
 
+        if result.hash == self.hash {
+            return Ok(crate::reporting::ReportEntry::new(
+                self.path.clone(),
+                result.size,
+                EntryStatus::Ok,
+            ));
+        }
         Ok(crate::reporting::ReportEntry::new(
             self.path.clone(),
             result.size,
-            if result.hash == self.hash {
-                EntryStatus::Ok
-            } else {
-                EntryStatus::VerificationError
-            },
-        ))
+            EntryStatus::VerificationError,
+        )
+        .with_hashes(self.hash.clone(), result.hash))
     }
 
     /// Checks only whether the entry's file exists on disk, without reading or
@@ -403,9 +479,8 @@ impl Entry {
                 EntryStatus::Missing
             }
             Err(e) => {
-                return Err(e).with_context(|| {
-                    format!("Failed checking existence of {:?}", self.path)
-                });
+                return Err(e)
+                    .with_context(|| format!("Failed checking existence of {:?}", self.path));
             }
         };
 
@@ -438,6 +513,21 @@ impl Catalog {
         &self.directory
     }
 
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Iterates over the entries below the scope of the directory. Without a
+    /// scope, yields all entries, including absolute paths outside the root.
+    pub(crate) fn iter_scoped_entries(&self) -> impl Iterator<Item = Entry> + '_ {
+        let scope = self.directory.scope().map(Path::to_owned);
+        self.iter_entries().filter(move |entry| {
+            scope
+                .as_deref()
+                .is_none_or(|scope| entry.path().starts_with(scope))
+        })
+    }
+
     /// Iterates over entries by reference, leaving the catalog intact so it
     /// can still be mutated and written back afterwards.
     pub(crate) fn iter_entries(&self) -> impl Iterator<Item = Entry> + '_ {
@@ -451,7 +541,7 @@ impl Catalog {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_ignored, Directory, IGNORE_FILE_NAME};
+    use super::{is_ignored, parse_catalog_line, Directory, IGNORE_FILE_NAME};
     use assert_fs::prelude::*;
 
     /// Builds a matcher from an ignore file written into a fresh temp directory.
@@ -461,7 +551,7 @@ mod tests {
     fn matcher_from(contents: &str) -> ignore::gitignore::Gitignore {
         let temp = assert_fs::TempDir::new().unwrap();
         temp.child(IGNORE_FILE_NAME).write_str(contents).unwrap();
-        let directory = Directory::new(temp.path()).unwrap();
+        let directory = Directory::from_params(temp.path(), None).unwrap();
         let matcher = directory.load_ignore_matcher().unwrap();
         std::sync::Arc::try_unwrap(matcher).unwrap_or_else(|arc| (*arc).clone())
     }
@@ -514,10 +604,38 @@ mod tests {
     #[test]
     fn missing_ignore_file_excludes_nothing_but_itself() {
         let temp = assert_fs::TempDir::new().unwrap();
-        let directory = Directory::new(temp.path()).unwrap();
+        let directory = Directory::from_params(temp.path(), None).unwrap();
         let matcher = directory.load_ignore_matcher().unwrap();
         assert!(is_ignored(&matcher, IGNORE_FILE_NAME));
         assert!(!is_ignored(&matcher, "a/1"));
         assert!(!is_ignored(&matcher, "c"));
+    }
+
+    #[test]
+    fn parses_binary_and_text_mode_lines() {
+        let (hash, path) = parse_catalog_line("abcd *a/b c").unwrap().unwrap();
+        assert_eq!((hash, path), (vec![0xab, 0xcd], "a/b c"));
+        let (hash, path) = parse_catalog_line("abcd  a/b c").unwrap().unwrap();
+        assert_eq!((hash, path), (vec![0xab, 0xcd], "a/b c"));
+    }
+
+    #[test]
+    fn strips_leading_current_directory() {
+        let (_, path) = parse_catalog_line("abcd  ./a/b").unwrap().unwrap();
+        assert_eq!(path, "a/b");
+    }
+
+    #[test]
+    fn skips_blank_and_comment_lines() {
+        for line in ["", "   ", "# comment", "; cfv comment"] {
+            assert!(parse_catalog_line(line).unwrap().is_none(), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_lines() {
+        for line in ["abcd", "abcd x", "zz *a", "abcd *"] {
+            assert!(parse_catalog_line(line).is_err(), "{line:?}");
+        }
     }
 }

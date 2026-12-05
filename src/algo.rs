@@ -20,6 +20,7 @@ use strum::{EnumIter, EnumString, IntoEnumIterator, IntoStaticStr};
     Copy,
     serde::Serialize,
     serde::Deserialize,
+    clap::ValueEnum,
 )]
 #[strum(serialize_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
@@ -32,34 +33,57 @@ pub enum Algorithm {
 }
 
 impl Algorithm {
-    pub fn try_deduce_from_path(root: &Path) -> Option<(Self, PathBuf)> {
-        let root_dir_name = root.file_name()?.to_string_lossy();
-        for variant in Self::iter() {
-            let ratify_path = root.join(format!("ratify-catalog.{variant}"));
-            tracing::debug!("Searching for {ratify_path:?}...");
-            if ratify_path.exists() {
-                return Some((variant, ratify_path));
-            }
-            let old_ratify_path = root.join(format!("ratify.{variant}"));
-            tracing::debug!("Searching for {old_ratify_path:?}...");
-            if old_ratify_path.exists() {
-                return Some((variant, old_ratify_path));
-            }
-            let legacy_path = root.join(format!("{root_dir_name}.{variant}"));
-            tracing::debug!("Searching for {legacy_path:?}...");
-            if legacy_path.exists() {
-                return Some((variant, legacy_path));
-            }
+    pub const DEFAULT_SIGN: Self = Self::Sha256;
+
+    /// File names a catalog of this algorithm can have in `root`, in lookup order.
+    fn catalog_file_names(self, root: &Path) -> Vec<String> {
+        let mut names = vec![format!("ratify-catalog.{self}"), format!("ratify.{self}")];
+        if let Some(dir_name) = root.file_name() {
+            names.push(format!("{}.{self}", dir_name.to_string_lossy()));
         }
-        None
+        names
+    }
+
+    /// Returns every catalog file that exists in `root`, in lookup order.
+    pub fn find_catalogs(root: &Path) -> Vec<(Self, PathBuf)> {
+        Self::iter()
+            .flat_map(|algo| {
+                algo.catalog_file_names(root)
+                    .into_iter()
+                    .map(move |name| (algo, root.join(name)))
+            })
+            .filter(|(_, path)| {
+                tracing::debug!("Searching for {path:?}...");
+                path.is_file()
+            })
+            .collect()
+    }
+
+    /// Whether `path` has the name of a catalog file of any algorithm in `root`.
+    pub fn is_catalog_file(root: &Path, path: &Path) -> bool {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return false;
+        };
+        parent == root
+            && Self::iter().any(|algo| {
+                algo.catalog_file_names(root)
+                    .iter()
+                    .any(|candidate| name == candidate.as_str())
+            })
+    }
+
+    pub fn lookup_description(root: &Path) -> String {
+        let dir_name = root
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "<dirname>".into());
+        format!("ratify-catalog.<algo>, ratify.<algo> or {dir_name}.<algo>")
     }
 
     pub fn try_deduce_from_file(file_path: &Path) -> Option<Self> {
         let file_name = file_path.file_name()?.to_string_lossy();
         if let Some(extension) = file_name.split('.').next_back() {
-            Self::iter().find(|variant| {
-                extension.eq_ignore_ascii_case(&variant.to_string())
-            })
+            Self::iter().find(|variant| extension.eq_ignore_ascii_case(&variant.to_string()))
         } else {
             None
         }
